@@ -1,12 +1,12 @@
 /*
- * qsignify.c - signify-shaped hybrid signatures: Ed25519 + ML-DSA.
+ * qsignify.c - signify-shaped ML-DSA signatures.
  *
- * Native backend: liboqs (ML-DSA-44/65/87) + OpenSSL EVP (Ed25519).
+ * Native backend: liboqs (ML-DSA-44/65/87).
  * Produces and consumes the SPEC.md wire format, interoperable with
  * qsignify.py and the BouncyCastle verifier in java/.
  *
- * The secret-key file layout here is backend-specific (raw Ed25519 seed +
- * liboqs ML-DSA secret key); public keys and signatures are shared.
+ * The secret-key file layout here is backend-specific (raw liboqs ML-DSA
+ * secret key); public keys and signatures are shared.
  *
  * SPDX-License-Identifier: ISC
  */
@@ -21,17 +21,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/evp.h>
 #include <oqs/oqs.h>
 
 #define COMMENTHDR "untrusted comment: "
 #define COMMENTHDRLEN (sizeof(COMMENTHDR) - 1)
 #define VERIFYWITH "verify with "
 #define KEYNUMLEN 8
-#define ED25519_PUBLEN 32
-#define ED25519_SEEDLEN 32
-#define ED25519_SIGLEN 64
-
 struct suite {
 	const char *tag;
 	const char *oqs_alg;
@@ -240,54 +235,17 @@ static void write_b64_file(const char *path, const char *comment,
 	free(out);
 }
 
-/* ------------------------------------------------------------- Ed25519 EVP */
-static int ed_sign(const uint8_t seed[ED25519_SEEDLEN], const uint8_t *msg,
-    size_t msglen, uint8_t sig[ED25519_SIGLEN])
-{
-	EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
-	    seed, ED25519_SEEDLEN);
-	EVP_MD_CTX *ctx = pkey ? EVP_MD_CTX_new() : NULL;
-	size_t siglen = ED25519_SIGLEN;
-	int ok = 0;
-
-	if (ctx && EVP_DigestSignInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
-	    EVP_DigestSign(ctx, sig, &siglen, msg, msglen) == 1 &&
-	    siglen == ED25519_SIGLEN)
-		ok = 1;
-	EVP_MD_CTX_free(ctx);
-	EVP_PKEY_free(pkey);
-	return ok;
-}
-
-static int ed_verify(const uint8_t pub[ED25519_PUBLEN], const uint8_t *msg,
-    size_t msglen, const uint8_t sig[ED25519_SIGLEN])
-{
-	EVP_PKEY *pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
-	    pub, ED25519_PUBLEN);
-	EVP_MD_CTX *ctx = pkey ? EVP_MD_CTX_new() : NULL;
-	int ok = 0;
-
-	if (ctx && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
-	    EVP_DigestVerify(ctx, sig, ED25519_SIGLEN, msg, msglen) == 1)
-		ok = 1;
-	EVP_MD_CTX_free(ctx);
-	EVP_PKEY_free(pkey);
-	return ok;
-}
-
 /* ------------------------------------------------------------------ keygen */
 static void generate(const char *pubpath, const char *secpath,
     const struct suite *s, const char *comment)
 {
 	OQS_SIG *oqs = OQS_SIG_new(s->oqs_alg);
-	uint8_t *pq_pub, *pq_sk, ed_seed[ED25519_SEEDLEN], ed_pub[ED25519_PUBLEN];
+	uint8_t *pq_pub, *pq_sk;
 	uint8_t keynum[KEYNUMLEN];
 	uint8_t *pub, *sec;
-	size_t publen = 2 + KEYNUMLEN + ED25519_PUBLEN + s->publen;
-	size_t seclen = 2 + KEYNUMLEN + ED25519_SEEDLEN + s->sklen;
+	size_t publen = 2 + KEYNUMLEN + s->publen;
+	size_t seclen = 2 + KEYNUMLEN + s->sklen;
 	char commentbuf[1024];
-	EVP_PKEY *edp = NULL;
-	size_t edpublen = ED25519_PUBLEN;
 
 	if (!oqs)
 		die("liboqs does not support the requested ML-DSA parameter set");
@@ -296,26 +254,17 @@ static void generate(const char *pubpath, const char *secpath,
 	if (OQS_SIG_keypair(oqs, pq_pub, pq_sk) != OQS_SUCCESS)
 		die("ML-DSA key generation failed");
 
-	random_bytes(ed_seed, ED25519_SEEDLEN);
 	random_bytes(keynum, KEYNUMLEN);
-
-	edp = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, ed_seed,
-	    ED25519_SEEDLEN);
-	if (!edp || EVP_PKEY_get_raw_public_key(edp, ed_pub, &edpublen) != 1)
-		die("Ed25519 key derivation failed");
-	EVP_PKEY_free(edp);
 
 	pub = xmalloc(publen);
 	memcpy(pub, s->tag, 2);
 	memcpy(pub + 2, keynum, KEYNUMLEN);
-	memcpy(pub + 2 + KEYNUMLEN, ed_pub, ED25519_PUBLEN);
-	memcpy(pub + 2 + KEYNUMLEN + ED25519_PUBLEN, pq_pub, s->publen);
+	memcpy(pub + 2 + KEYNUMLEN, pq_pub, s->publen);
 
 	sec = xmalloc(seclen);
 	memcpy(sec, s->tag, 2);
 	memcpy(sec + 2, keynum, KEYNUMLEN);
-	memcpy(sec + 2 + KEYNUMLEN, ed_seed, ED25519_SEEDLEN);
-	memcpy(sec + 2 + KEYNUMLEN + ED25519_SEEDLEN, pq_sk, s->sklen);
+	memcpy(sec + 2 + KEYNUMLEN, pq_sk, s->sklen);
 
 	snprintf(commentbuf, sizeof(commentbuf), "%s public key",
 	    comment ? comment : "qsignify");
@@ -341,11 +290,11 @@ static void sign_file(const char *secpath, const char *msgpath,
 	uint8_t *msg = read_file(msgpath, &msglen);
 	const struct suite *s;
 	OQS_SIG *oqs;
-	uint8_t *sig, ed_sig[ED25519_SIGLEN];
+	uint8_t *sig;
 	uint8_t *pq_sig;
 	size_t pq_siglen;
 	char sigcomment[2048];
-	size_t expect = 2 + KEYNUMLEN + ED25519_SEEDLEN;
+	size_t expect = 2 + KEYNUMLEN;
 
 	s = find_suite((char *)sec);
 	if (!s)
@@ -358,18 +307,17 @@ static void sign_file(const char *secpath, const char *msgpath,
 		die("liboqs init failed");
 	pq_sig = xmalloc(s->siglen);
 
-	if (!ed_sign(sec + 2 + KEYNUMLEN, msg, msglen, ed_sig))
-		die("Ed25519 signing failed");
 	if (OQS_SIG_sign(oqs, pq_sig, &pq_siglen, msg, msglen,
 	    sec + expect) != OQS_SUCCESS)
 		die("ML-DSA signing failed");
+	if (pq_siglen != s->siglen)
+		die("unexpected ML-DSA signature length");
 
-	siglen = 2 + KEYNUMLEN + ED25519_SIGLEN + pq_siglen;
+	siglen = 2 + KEYNUMLEN + pq_siglen;
 	sig = xmalloc(siglen);
 	memcpy(sig, sec, 2);
 	memcpy(sig + 2, sec + 2, KEYNUMLEN);
-	memcpy(sig + 2 + KEYNUMLEN, ed_sig, ED25519_SIGLEN);
-	memcpy(sig + 2 + KEYNUMLEN + ED25519_SIGLEN, pq_sig, pq_siglen);
+	memcpy(sig + 2 + KEYNUMLEN, pq_sig, pq_siglen);
 
 	/* comment: "verify with <name>.pub" when the sec file is named *.sec */
 	{
@@ -413,21 +361,18 @@ static int verify_file(const char *pubpath, const char *msgpath,
 		die("verification failed: checked against wrong key");
 	if (memcmp(pub, sig, 2) != 0)
 		die("verification failed: algorithm mismatch");
-	if (publen != 2 + KEYNUMLEN + ED25519_PUBLEN + s->publen)
+	if (publen != 2 + KEYNUMLEN + s->publen)
 		die("malformed public key");
-	if (siglen != 2 + KEYNUMLEN + ED25519_SIGLEN + s->siglen)
+	if (siglen != 2 + KEYNUMLEN + s->siglen)
 		die("malformed signature");
 
 	oqs = OQS_SIG_new(s->oqs_alg);
 	if (!oqs)
 		die("liboqs init failed");
 
-	if (!ed_verify(pub + 2 + KEYNUMLEN, msg, msglen,
-	    sig + 2 + KEYNUMLEN))
-		fprintf(stderr, "qsignify: Ed25519 verification failed\n");
-	else if (OQS_SIG_verify(oqs, msg, msglen,
-	    sig + 2 + KEYNUMLEN + ED25519_SIGLEN, s->siglen,
-	    pub + 2 + KEYNUMLEN + ED25519_PUBLEN) != OQS_SUCCESS)
+	if (OQS_SIG_verify(oqs, msg, msglen,
+	    sig + 2 + KEYNUMLEN, s->siglen,
+	    pub + 2 + KEYNUMLEN) != OQS_SUCCESS)
 		fprintf(stderr, "qsignify: ML-DSA verification failed\n");
 	else
 		ok = 1;

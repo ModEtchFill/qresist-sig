@@ -2,7 +2,7 @@
 # End-to-end + interoperability tests for qsignify.
 #
 #   python reference  (qsignify.py, OpenSSL backend)
-#   native reference  (src/qsignify, liboqs + OpenSSL)      [if built]
+#   native reference  (src/qsignify, liboqs)                [if built]
 #   BouncyCastle      (java/QSignifyVerify.java)            [if BCPROV_JAR set]
 set -euo pipefail
 

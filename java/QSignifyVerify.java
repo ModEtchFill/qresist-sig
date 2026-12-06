@@ -1,8 +1,7 @@
 /*
  * QSignifyVerify - BouncyCastle interoperability check for qsignify files.
  *
- * Verifies a SPEC.md hybrid signature using BouncyCastle only:
- *   - Ed25519       (org.bouncycastle.crypto.signers.Ed25519Signer)
+ * Verifies a SPEC.md ML-DSA signature using BouncyCastle only:
  *   - ML-DSA-44/65/87 (org.bouncycastle.pqc.crypto.mldsa.MLDSASigner)
  *
  * Build (Maven):
@@ -21,8 +20,6 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Base64;
 
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
-import org.bouncycastle.crypto.signers.Ed25519Signer;
 import org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters;
 import org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters;
 import org.bouncycastle.pqc.crypto.mldsa.MLDSASigner;
@@ -31,9 +28,6 @@ public final class QSignifyVerify {
 
     private static final String COMMENTHDR = "untrusted comment: ";
     private static final int KEYNUM_LEN = 8;
-    private static final int ED25519_PUB_LEN = 32;
-    private static final int ED25519_SIG_LEN = 64;
-
     private static byte[] payload(String path) throws Exception {
         String text = new String(Files.readAllBytes(Paths.get(path)), "US-ASCII");
         String[] lines = text.split("\n");
@@ -63,15 +57,11 @@ public final class QSignifyVerify {
         int po = 2;
         byte[] pubKeynum = java.util.Arrays.copyOfRange(pub, po, po + KEYNUM_LEN);
         po += KEYNUM_LEN;
-        byte[] edPub = java.util.Arrays.copyOfRange(pub, po, po + ED25519_PUB_LEN);
-        po += ED25519_PUB_LEN;
         byte[] pqPub = java.util.Arrays.copyOfRange(pub, po, pub.length);
 
         int so = 2;
         byte[] sigKeynum = java.util.Arrays.copyOfRange(sig, so, so + KEYNUM_LEN);
         so += KEYNUM_LEN;
-        byte[] edSig = java.util.Arrays.copyOfRange(sig, so, so + ED25519_SIG_LEN);
-        so += ED25519_SIG_LEN;
         byte[] pqSig = java.util.Arrays.copyOfRange(sig, so, sig.length);
 
         if (!java.util.Arrays.equals(pubKeynum, sigKeynum)) {
@@ -79,19 +69,13 @@ public final class QSignifyVerify {
             return false;
         }
 
-        Ed25519Signer ed = new Ed25519Signer();
-        ed.init(false, new Ed25519PublicKeyParameters(edPub, 0));
-        ed.update(msg, 0, msg.length);
-        boolean edOk = ed.verifySignature(edSig);
-
         MLDSASigner pq = new MLDSASigner();
         pq.init(false, new MLDSAPublicKeyParameters(paramsFor(pubTag), pqPub));
         pq.update(msg, 0, msg.length);
         boolean pqOk = pq.verifySignature(pqSig);
 
-        System.out.println("  Ed25519 : " + (edOk ? "OK" : "FAIL"));
         System.out.println("  ML-DSA  : " + (pqOk ? "OK" : "FAIL"));
-        return edOk && pqOk;
+        return pqOk;
     }
 
     public static void main(String[] args) throws Exception {

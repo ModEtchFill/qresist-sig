@@ -1,4 +1,4 @@
-# Native qsignify: liboqs (ML-DSA) + OpenSSL (Ed25519).
+# Native qsignify: liboqs (ML-DSA).
 #
 # liboqs is expected at ../third_party/liboqs (see scripts/build-liboqs.sh),
 # or set LIBOQS=/path/to/prefix.
@@ -9,7 +9,7 @@ LIBOQS ?= $(abspath $(CURDIR)/../third_party/liboqs)
 CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -Wpedantic -I$(LIBOQS)/include
 LDFLAGS += -L$(LIBOQS)/lib -Wl,-rpath,$(LIBOQS)/lib
-LDLIBS += -loqs -lcrypto
+LDLIBS += -loqs
 
 all: qsignify
 

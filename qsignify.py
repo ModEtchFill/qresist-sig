@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# qsignify - openbsd-signify-shaped hybrid signatures: Ed25519 + ML-DSA (FIPS 204)
+# qsignify - openbsd-signify-shaped ML-DSA signatures (FIPS 204)
 #
-# Reference implementation. Requires the `openssl` CLI (3.5+) for the
-# ML-DSA / Ed25519 primitives. See SPEC.md for the wire format.
+# Reference implementation. Requires the `openssl` CLI (3.5+) for ML-DSA.
+# See SPEC.md for the wire format.
 #
 # SPDX-License-Identifier: ISC
 
@@ -25,12 +25,9 @@ SUITES = {
 }
 DEFAULT_SUITE = "Q2"
 
-ED25519_PUBLEN = 32
-ED25519_SIGLEN = 64
 KEYNUMLEN = 8
 
-# DER OIDs (full OID TLV) used to rebuild SubjectPublicKeyInfo wrappers.
-ED25519_OID = bytes.fromhex("06032b6570")
+# DER OID (full OID TLV) used to rebuild SubjectPublicKeyInfo wrappers.
 MLDSA_OID = {
     "Q2": bytes.fromhex("0609608648016503040311"),
     "Q3": bytes.fromhex("0609608648016503040312"),
@@ -184,17 +181,14 @@ def cmd_generate(args):
     if args.comment is None:
         args.comment = "qsignify"
 
-    ed_sk = openssl_genpkey("ED25519")
     pq_sk = openssl_genpkey(algo)
-    ed_pub = openssl_pubkey_raw(ed_sk, ED25519_PUBLEN)
     pq_pub = openssl_pubkey_raw(pq_sk, publen)
     keynum = os.urandom(KEYNUMLEN)
 
-    pub = tag.encode() + keynum + ed_pub + pq_pub
+    pub = tag.encode() + keynum + pq_pub
     sec = (
         tag.encode()
         + keynum
-        + struct.pack(">H", len(ed_sk)) + ed_sk
         + struct.pack(">H", len(pq_sk)) + pq_sk
     )
 
@@ -209,16 +203,14 @@ def _parse_seckey(sec):
         raise QSignifyError(f"unsupported algorithm tag {tag!r}")
     keynum = sec[2:2 + KEYNUMLEN]
     off = 2 + KEYNUMLEN
-    (ed_len,) = struct.unpack_from(">H", sec, off)
-    off += 2
-    ed_sk = sec[off:off + ed_len]
-    off += ed_len
+    if len(sec) < off + 2:
+        raise QSignifyError("truncated secret key")
     (pq_len,) = struct.unpack_from(">H", sec, off)
     off += 2
     pq_sk = sec[off:off + pq_len]
-    if len(pq_sk) != pq_len:
+    if len(pq_sk) != pq_len or len(sec) != off + pq_len:
         raise QSignifyError("truncated secret key")
-    return tag, keynum, ed_sk, pq_sk
+    return tag, keynum, pq_sk
 
 
 def _parse_pubkey(pub):
@@ -228,24 +220,21 @@ def _parse_pubkey(pub):
     _, publen, _ = SUITES[tag]
     keynum = pub[2:2 + KEYNUMLEN]
     off = 2 + KEYNUMLEN
-    ed_pub = pub[off:off + ED25519_PUBLEN]
-    off += ED25519_PUBLEN
     pq_pub = pub[off:off + publen]
-    if len(pq_pub) != publen:
+    if len(pq_pub) != publen or len(pub) != off + publen:
         raise QSignifyError("truncated public key")
-    return tag, keynum, ed_pub, pq_pub
+    return tag, keynum, pq_pub
 
 
 def cmd_sign(args):
     _, sec = read_b64_file(args.seckey)
-    tag, keynum, ed_sk, pq_sk = _parse_seckey(sec)
+    tag, keynum, pq_sk = _parse_seckey(sec)
     algo = SUITES[tag][0]
     msg = read_message(args.message)
 
-    ed_sig = openssl_sign(ed_sk, msg)
     pq_sig = openssl_sign(pq_sk, msg)
-    if len(ed_sig) != ED25519_SIGLEN:
-        raise QSignifyError("unexpected Ed25519 signature length from backend")
+    if len(pq_sig) != SUITES[tag][2]:
+        raise QSignifyError("unexpected ML-DSA signature length from backend")
 
     name = keyname_basename(args.seckey)
     if name:
@@ -253,7 +242,7 @@ def cmd_sign(args):
     else:
         comment = "signature from " + os.path.basename(args.seckey)
 
-    payload = tag.encode() + keynum + ed_sig + pq_sig
+    payload = tag.encode() + keynum + pq_sig
     write_b64_file(args.sigfile, comment, payload, 0o666)
     print(f"signature written to {args.sigfile}")
 
@@ -264,17 +253,15 @@ def _parse_sig(sig):
         raise QSignifyError(f"unsupported algorithm tag {tag!r}")
     keynum = sig[2:2 + KEYNUMLEN]
     off = 2 + KEYNUMLEN
-    ed_sig = sig[off:off + ED25519_SIGLEN]
-    off += ED25519_SIGLEN
     pq_sig = sig[off:]
-    return tag, keynum, ed_sig, pq_sig
+    return tag, keynum, pq_sig
 
 
 def cmd_verify(args):
     _, pub = read_b64_file(args.pubkey)
     _, sig = read_b64_file(args.sigfile)
-    tag, keynum, ed_pub, pq_pub = _parse_pubkey(pub)
-    sig_tag, sig_keynum, ed_sig, pq_sig = _parse_sig(sig)
+    tag, keynum, pq_pub = _parse_pubkey(pub)
+    sig_tag, sig_keynum, pq_sig = _parse_sig(sig)
 
     if tag != sig_tag:
         raise QSignifyError("verification failed: algorithm mismatch")
@@ -284,8 +271,6 @@ def cmd_verify(args):
         raise QSignifyError("verification failed: malformed signature length")
 
     msg = read_message(args.message)
-    if not openssl_verify(ed_pub, ED25519_OID, msg, ed_sig):
-        raise QSignifyError("signature verification failed (Ed25519)")
     if not openssl_verify(pq_pub, MLDSA_OID[tag], msg, pq_sig):
         raise QSignifyError("signature verification failed (ML-DSA)")
     if not args.quiet:
@@ -296,7 +281,7 @@ def cmd_verify(args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="qsignify",
-        description="signify-style hybrid Ed25519 + ML-DSA signatures",
+        description="signify-style ML-DSA signatures",
     )
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("-G", "--generate", action="store_true", help="generate a keypair")
@@ -309,7 +294,7 @@ def build_parser():
     p.add_argument("-x", "--sigfile", help="signature file")
     p.add_argument("-c", "--comment", help="key comment")
     p.add_argument("-a", "--alg", choices=sorted(SUITES), default=DEFAULT_SUITE,
-                   help="hybrid suite (default: %(default)s)")
+                   help="ML-DSA suite (default: %(default)s)")
     p.add_argument("-q", "--quiet", action="store_true", help="suppress output")
     return p
 
