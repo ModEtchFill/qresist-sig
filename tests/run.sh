@@ -43,6 +43,87 @@ check_fail() {
   fi
 }
 
+run_native() {
+  python3 - "$@" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True
+)
+os.close(slave)
+output = b""
+sent = set()
+password = os.environ.get(
+    "QSIGNIFY_TEST_PASSPHRASE", "test passphrase only"
+).encode()
+prompts = (b"Enter passphrase: ", b"Confirm passphrase: ")
+arguments = sys.argv[1:]
+expected = {0, 1} if "-G" in arguments else ({0} if "-S" in arguments else set())
+deadline = time.monotonic() + 90
+try:
+    while proc.poll() is None and time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if ready:
+            try:
+                output += os.read(master, 4096)
+            except OSError:
+                break
+            for index, prompt in enumerate(prompts):
+                if index not in sent and prompt in output:
+                    os.write(master, password + b"\n")
+                    sent.add(index)
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait()
+        raise SystemExit("native qsignify timed out")
+finally:
+    os.close(master)
+if sent != expected:
+    raise SystemExit(f"unexpected passphrase prompts: expected {expected}, got {sent}")
+if proc.returncode != 0:
+    sys.stderr.buffer.write(output)
+    raise SystemExit(proc.returncode)
+PY
+}
+
+is_encrypted_native_key() {
+  python3 - "$1" <<'PY'
+import base64
+import sys
+
+with open(sys.argv[1], "rb") as keyfile:
+    payload = base64.b64decode(keyfile.read().splitlines()[1])
+raise SystemExit(0 if payload[10:14] == b"QSE1" else 1)
+PY
+}
+
+tamper_native_key() {
+  python3 - "$1" "$2" <<'PY'
+import base64
+import os
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    lines = source.read().splitlines()
+payload = bytearray(base64.b64decode(lines[1]))
+payload[42] ^= 1
+lines[1] = base64.b64encode(payload)
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "wb") as target:
+    target.write(b"\n".join(lines) + b"\n")
+PY
+}
+
+wrong_passphrase_sign() {
+  QSIGNIFY_TEST_PASSPHRASE=wrong run_native "$@"
+}
+
 for a in Q2 Q3 Q5; do
   echo "== $a =="
 
@@ -59,8 +140,14 @@ for a in Q2 Q3 Q5; do
 
   # --- native liboqs reference ---
   if [[ -n "$native" ]]; then
-    "$native" -G -a "$a" -p "$tmp/$a.c.pub" -s "$tmp/$a.c.sec" -c "native $a" >/dev/null
-    "$native" -S -s "$tmp/$a.c.sec" -m "$tmp/msg" -x "$tmp/$a.c.sig" >/dev/null
+    run_native "$native" -G -a "$a" -p "$tmp/$a.c.pub" -s "$tmp/$a.c.sec" -c "native $a" >/dev/null
+    check "native: encrypts secret key" is_encrypted_native_key "$tmp/$a.c.sec"
+    run_native "$native" -S -s "$tmp/$a.c.sec" -m "$tmp/msg" -x "$tmp/$a.c.sig" >/dev/null
+    check_fail "native: rejects wrong passphrase" \
+      wrong_passphrase_sign "$native" -S -s "$tmp/$a.c.sec" -m "$tmp/msg" -x "$tmp/$a.c.sig"
+    tamper_native_key "$tmp/$a.c.sec" "$tmp/$a.c.tampered.sec"
+    check_fail "native: rejects modified secret key" \
+      run_native "$native" -S -s "$tmp/$a.c.tampered.sec" -m "$tmp/msg" -x "$tmp/$a.c.sig"
     check "native: verifies own signature" \
       "$native" -V -p "$tmp/$a.c.pub" -m "$tmp/msg" -x "$tmp/$a.c.sig" -q
     check_fail "native: rejects tampered message" \

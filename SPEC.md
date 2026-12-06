@@ -1,8 +1,9 @@
-# qsignify wire format (v1)
+# qsignify wire format
 
 `qsignify` keeps the on-disk shape of OpenBSD `signify(1)` — a base64 payload
 behind an `untrusted comment:` line — but the payload is a post-quantum
-ML-DSA signature.
+ML-DSA signature. Public keys and signatures use the shared format below;
+secret-key payloads are backend-specific.
 
 Two algorithm tags are compared by the parser, mirroring signify's
 `memcmp(buf, "Ed", 2)` check. The first byte is always `Q`, the second
@@ -24,17 +25,28 @@ untrusted comment: <name> public key
 base64( Q<p> || keynum[8] || mldsa_pub[PKLEN] )
 ```
 
-## Secret key file
+## Secret key files
 
-Unlike signify's bcrypt-encrypted secret key, v1 stores the ML-DSA PKCS#8
-private key directly so the reference implementation can hand it to a backend.
-This is a **prototype format**; the layout is versioned by the leading tag and
-is expected to gain passphrase encryption later.
+The Python reference currently stores its OpenSSL PKCS#8 private key
+unencrypted:
 
 ```
 untrusted comment: <name> secret key
 base64( Q<p> || keynum[8] || u16 mldsa_pkcs8_len || mldsa_pkcs8_der )
 ```
+
+The native implementation writes a passphrase-encrypted raw liboqs secret key:
+
+```
+untrusted comment: <name> secret key
+base64( Q<p> || keynum[8] || "QSE1" || salt[16] || nonce[12] ||
+        AES-256-GCM(mldsa_sk[SKLEN]) || tag[16] )
+```
+
+The KDF is scrypt with `N=131072`, `r=8`, and `p=1`; the GCM additional
+authenticated data is `Q<p> || keynum || "QSE1" || salt`. New native keys use
+this format. The native implementation also reads the earlier raw liboqs
+format (`Q<p> || keynum || mldsa_sk`) for compatibility and warns when it does.
 
 ## Signature file
 

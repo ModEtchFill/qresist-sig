@@ -5,8 +5,8 @@
  * Produces and consumes the SPEC.md wire format, interoperable with
  * qsignify.py and the BouncyCastle verifier in java/.
  *
- * The secret-key file layout here is backend-specific (raw liboqs ML-DSA
- * secret key); public keys and signatures are shared.
+ * The secret-key file layout here is backend-specific (encrypted raw liboqs
+ * ML-DSA secret key); public keys and signatures are shared.
  *
  * SPDX-License-Identifier: ISC
  */
@@ -21,12 +21,28 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <oqs/oqs.h>
 
 #define COMMENTHDR "untrusted comment: "
 #define COMMENTHDRLEN (sizeof(COMMENTHDR) - 1)
 #define VERIFYWITH "verify with "
 #define KEYNUMLEN 8
+#define SECRET_PREFIX_LEN (2 + KEYNUMLEN)
+#define SECRET_MAGIC "QSE1"
+#define SECRET_MAGIC_LEN 4
+#define SECRET_SALT_LEN 16
+#define SECRET_NONCE_LEN 12
+#define SECRET_TAG_LEN 16
+#define SECRET_HEADER_LEN (SECRET_PREFIX_LEN + SECRET_MAGIC_LEN + \
+    SECRET_SALT_LEN + SECRET_NONCE_LEN)
+#define SECRET_KDF_N (1UL << 17)
+#define SECRET_KDF_R 8
+#define SECRET_KDF_P 1
+#define SECRET_KDF_MAXMEM (256UL * 1024 * 1024)
+#define SECRET_KEY_LEN 32
+
 struct suite {
 	const char *tag;
 	const char *oqs_alg;
@@ -119,6 +135,138 @@ static void random_bytes(uint8_t *buf, size_t len)
 	}
 }
 
+static void read_passphrase(char *pass, size_t passcap, int confirm)
+{
+	char confirmation[1024];
+
+	if (EVP_read_pw_string(pass, (int)passcap,
+	    "Enter passphrase: ", 0) != 0) {
+		OPENSSL_cleanse(pass, passcap);
+		die("cannot read passphrase");
+	}
+	if (pass[0] == '\0') {
+		OPENSSL_cleanse(pass, passcap);
+		die("passphrase must not be empty");
+	}
+	if (confirm) {
+		if (EVP_read_pw_string(confirmation, sizeof(confirmation),
+		    "Confirm passphrase: ", 0) != 0) {
+			OPENSSL_cleanse(confirmation, sizeof(confirmation));
+			OPENSSL_cleanse(pass, passcap);
+			die("cannot read passphrase confirmation");
+		}
+		if (strlen(pass) != strlen(confirmation) ||
+		    CRYPTO_memcmp(pass, confirmation, strlen(pass) + 1) != 0) {
+			OPENSSL_cleanse(confirmation, sizeof(confirmation));
+			OPENSSL_cleanse(pass, passcap);
+			die("passphrases do not match");
+		}
+		OPENSSL_cleanse(confirmation, sizeof(confirmation));
+	}
+}
+
+static void derive_secret_key(const char *pass, const uint8_t *salt,
+    uint8_t *key)
+{
+	if (EVP_PBE_scrypt(pass, strlen(pass), salt, SECRET_SALT_LEN,
+	    SECRET_KDF_N, SECRET_KDF_R, SECRET_KDF_P, SECRET_KDF_MAXMEM,
+	    key, SECRET_KEY_LEN) != 1)
+		die("passphrase key derivation failed");
+}
+
+static uint8_t *encrypt_secret(const uint8_t *plain, size_t plainlen,
+    const char *pass, size_t *outlen)
+{
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	uint8_t key[SECRET_KEY_LEN];
+	uint8_t *out;
+	size_t len = SECRET_HEADER_LEN + plainlen - SECRET_PREFIX_LEN +
+	    SECRET_TAG_LEN;
+	int n, total = 0;
+
+	if (!ctx)
+		die("cannot initialize secret-key encryption");
+	out = xmalloc(len);
+	memcpy(out, plain, SECRET_PREFIX_LEN);
+	memcpy(out + SECRET_PREFIX_LEN, SECRET_MAGIC, SECRET_MAGIC_LEN);
+	random_bytes(out + SECRET_PREFIX_LEN + SECRET_MAGIC_LEN,
+	    SECRET_SALT_LEN + SECRET_NONCE_LEN);
+	derive_secret_key(pass,
+	    out + SECRET_PREFIX_LEN + SECRET_MAGIC_LEN, key);
+
+	if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, SECRET_NONCE_LEN,
+	    NULL) != 1 ||
+	    EVP_EncryptInit_ex(ctx, NULL, NULL, key,
+	    out + SECRET_PREFIX_LEN + SECRET_MAGIC_LEN + SECRET_SALT_LEN) != 1 ||
+	    EVP_EncryptUpdate(ctx, NULL, &n, out,
+	    SECRET_PREFIX_LEN + SECRET_MAGIC_LEN + SECRET_SALT_LEN) != 1 ||
+	    EVP_EncryptUpdate(ctx, out + SECRET_HEADER_LEN, &n,
+	    plain + SECRET_PREFIX_LEN, (int)(plainlen - SECRET_PREFIX_LEN)) != 1)
+		die("secret-key encryption failed");
+	total = n;
+	if (EVP_EncryptFinal_ex(ctx, out + SECRET_HEADER_LEN + total, &n) != 1)
+		die("secret-key encryption failed");
+	total += n;
+	if ((size_t)total != plainlen - SECRET_PREFIX_LEN ||
+	    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, SECRET_TAG_LEN,
+	    out + SECRET_HEADER_LEN + total) != 1)
+		die("secret-key encryption failed");
+
+	EVP_CIPHER_CTX_free(ctx);
+	OPENSSL_cleanse(key, sizeof(key));
+	*outlen = len;
+	return out;
+}
+
+static uint8_t *decrypt_secret(const uint8_t *encrypted, size_t encryptedlen,
+    size_t sklen, const char *pass)
+{
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	uint8_t key[SECRET_KEY_LEN];
+	uint8_t *plain;
+	size_t expected = SECRET_HEADER_LEN + sklen + SECRET_TAG_LEN;
+	size_t aadlen = SECRET_PREFIX_LEN + SECRET_MAGIC_LEN + SECRET_SALT_LEN;
+	int n, total = 0;
+
+	if (encryptedlen != expected)
+		die("malformed encrypted secret key");
+	if (!ctx)
+		die("cannot initialize secret-key decryption");
+	plain = xmalloc(SECRET_PREFIX_LEN + sklen);
+	memcpy(plain, encrypted, SECRET_PREFIX_LEN);
+	derive_secret_key(pass,
+	    encrypted + SECRET_PREFIX_LEN + SECRET_MAGIC_LEN, key);
+
+	if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, SECRET_NONCE_LEN,
+	    NULL) != 1 ||
+	    EVP_DecryptInit_ex(ctx, NULL, NULL, key,
+	    encrypted + SECRET_PREFIX_LEN + SECRET_MAGIC_LEN +
+	    SECRET_SALT_LEN) != 1 ||
+	    EVP_DecryptUpdate(ctx, NULL, &n, encrypted, (int)aadlen) != 1 ||
+	    EVP_DecryptUpdate(ctx, plain + SECRET_PREFIX_LEN, &n,
+	    encrypted + SECRET_HEADER_LEN, (int)sklen) != 1)
+		die("secret-key decryption failed");
+	total = n;
+	if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, SECRET_TAG_LEN,
+	    (void *)(encrypted + SECRET_HEADER_LEN + sklen)) != 1 ||
+	    EVP_DecryptFinal_ex(ctx, plain + SECRET_PREFIX_LEN + total, &n) != 1) {
+		EVP_CIPHER_CTX_free(ctx);
+		OPENSSL_cleanse(key, sizeof(key));
+		OPENSSL_cleanse(plain, SECRET_PREFIX_LEN + sklen);
+		free(plain);
+		die("incorrect passphrase or damaged secret key");
+	}
+	total += n;
+	if ((size_t)total != sklen)
+		die("malformed decrypted secret key");
+
+	EVP_CIPHER_CTX_free(ctx);
+	OPENSSL_cleanse(key, sizeof(key));
+	return plain;
+}
+
 static uint8_t *b64_decode(const char *in, size_t inlen, size_t *outlen)
 {
 	uint8_t *out = xmalloc(inlen / 4 * 3 + 4);
@@ -181,6 +329,8 @@ static void write_file(const char *path, const void *buf, size_t len, mode_t mod
 	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
 	if (fd < 0)
 		die("cannot open output file");
+	if (mode == 0600 && fchmod(fd, 0600) < 0)
+		die("cannot protect secret-key file");
 	if (write(fd, buf, len) != (ssize_t)len)
 		die("short write");
 	close(fd);
@@ -242,13 +392,16 @@ static void generate(const char *pubpath, const char *secpath,
 	OQS_SIG *oqs = OQS_SIG_new(s->oqs_alg);
 	uint8_t *pq_pub, *pq_sk;
 	uint8_t keynum[KEYNUMLEN];
-	uint8_t *pub, *sec;
+	uint8_t *pub, *sec, *encsec;
 	size_t publen = 2 + KEYNUMLEN + s->publen;
 	size_t seclen = 2 + KEYNUMLEN + s->sklen;
+	size_t encseclen;
+	char pass[1024];
 	char commentbuf[1024];
 
 	if (!oqs)
 		die("liboqs does not support the requested ML-DSA parameter set");
+	read_passphrase(pass, sizeof(pass), 1);
 	pq_pub = xmalloc(s->publen);
 	pq_sk = xmalloc(s->sklen);
 	if (OQS_SIG_keypair(oqs, pq_pub, pq_sk) != OQS_SUCCESS)
@@ -265,18 +418,23 @@ static void generate(const char *pubpath, const char *secpath,
 	memcpy(sec, s->tag, 2);
 	memcpy(sec + 2, keynum, KEYNUMLEN);
 	memcpy(sec + 2 + KEYNUMLEN, pq_sk, s->sklen);
+	encsec = encrypt_secret(sec, seclen, pass, &encseclen);
+	OPENSSL_cleanse(pass, sizeof(pass));
 
 	snprintf(commentbuf, sizeof(commentbuf), "%s public key",
 	    comment ? comment : "qsignify");
 	write_b64_file(pubpath, commentbuf, pub, publen, 0666);
 	snprintf(commentbuf, sizeof(commentbuf), "%s secret key",
 	    comment ? comment : "qsignify");
-	write_b64_file(secpath, commentbuf, sec, seclen, 0600);
+	write_b64_file(secpath, commentbuf, encsec, encseclen, 0600);
 
+	OPENSSL_cleanse(pq_sk, s->sklen);
+	OPENSSL_cleanse(sec, seclen);
 	free(pq_pub);
 	free(pq_sk);
 	free(pub);
 	free(sec);
+	free(encsec);
 	OQS_SIG_free(oqs);
 }
 
@@ -287,20 +445,36 @@ static void sign_file(const char *secpath, const char *msgpath,
 	char comment[1024];
 	size_t seclen, msglen, siglen;
 	uint8_t *sec = parse_b64_file(secpath, &seclen, comment, sizeof(comment));
+	uint8_t *rawsec = sec;
 	uint8_t *msg = read_file(msgpath, &msglen);
 	const struct suite *s;
 	OQS_SIG *oqs;
 	uint8_t *sig;
 	uint8_t *pq_sig;
 	size_t pq_siglen;
+	char pass[1024];
 	char sigcomment[2048];
 	size_t expect = 2 + KEYNUMLEN;
 
+	if (seclen < SECRET_PREFIX_LEN)
+		die("malformed secret key");
 	s = find_suite((char *)sec);
 	if (!s)
 		die("unsupported algorithm tag in secret key");
-	if (seclen != expect + s->sklen)
+	if (seclen >= SECRET_PREFIX_LEN + SECRET_MAGIC_LEN &&
+	    memcmp(sec + SECRET_PREFIX_LEN, SECRET_MAGIC, SECRET_MAGIC_LEN) == 0) {
+		read_passphrase(pass, sizeof(pass), 0);
+		sec = decrypt_secret(rawsec, seclen, s->sklen, pass);
+		OPENSSL_cleanse(pass, sizeof(pass));
+		OPENSSL_cleanse(rawsec, seclen);
+		free(rawsec);
+		seclen = expect + s->sklen;
+	} else if (seclen == expect + s->sklen) {
+		fprintf(stderr,
+		    "qsignify: warning: using an unencrypted legacy secret key\n");
+	} else {
 		die("malformed secret key");
+	}
 
 	oqs = OQS_SIG_new(s->oqs_alg);
 	if (!oqs)
@@ -335,9 +509,11 @@ static void sign_file(const char *secpath, const char *msgpath,
 
 	write_b64_file(sigpath, sigcomment, sig, siglen, 0666);
 
+	OPENSSL_cleanse(sec, seclen);
 	free(sec);
 	free(msg);
 	free(sig);
+	OPENSSL_cleanse(pq_sig, s->siglen);
 	free(pq_sig);
 	OQS_SIG_free(oqs);
 }
@@ -393,7 +569,9 @@ static void usage(void)
 	fprintf(stderr,
 	    "usage:\n"
 	    "  qsignify -G [-a Q2|Q3|Q5] [-c comment] -p pub -s sec\n"
+	    "      (prompts twice for secret-key passphrase)\n"
 	    "  qsignify -S -s sec -m message [-x sig]\n"
+	    "      (prompts for encrypted secret-key passphrase)\n"
 	    "  qsignify -V [-q] -p pub -m message -x sig\n");
 	exit(1);
 }

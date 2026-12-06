@@ -1,6 +1,8 @@
 # qresist-sig
 
-**DO NOT USE!!!! UNPROTECTED SECRET KEY**
+**The Python reference writes unencrypted secret-key files. Do not use those
+files to protect real keys. The native implementation encrypts new secret-key
+files with a passphrase.**
 
 `signify(1)`-shaped post-quantum ML-DSA signatures. A signature is bound to a
 specific keypair with an 8-byte `keynum` — exactly like OpenBSD signify.
@@ -21,8 +23,8 @@ specific keypair with an 8-byte `keynum` — exactly like OpenBSD signify.
 
 Public keys and signatures are the shared wire format; the two backends
 produce byte-compatible `.pub`/`.sig` files and can verify each other. The
-`.sec` layout is backend-specific (Python stores OpenSSL PKCS#8 DER; the
-native tool stores the raw liboqs ML-DSA secret key).
+`.sec` layout is backend-specific. Python stores OpenSSL PKCS#8 DER without
+encryption. The native tool encrypts its liboqs ML-DSA secret key.
 
 ## Build
 
@@ -30,7 +32,7 @@ native tool stores the raw liboqs ML-DSA secret key).
 # 1. liboqs into third_party/liboqs (no root needed)
 ./scripts/build-liboqs.sh          # LIBOQS_VERSION=0.16.0 by default
 
-# 2. native qsignify
+# 2. native qsignify (requires libcrypto development headers/libraries)
 make -C src
 
 # 3. optional: BouncyCastle jar for the interop test
@@ -39,7 +41,9 @@ make -C src
 
 ## Usage
 
-Python reference and native binary accept the same flags:
+Python reference and native binary accept the same flags. The native binary
+prompts for a passphrase twice when generating a key and once when signing.
+Keep the passphrase safe: it cannot be recovered if lost.
 
 ```sh
 qsignify -G -a Q2 -p demo.pub -s demo.sec -c demo   # generate
@@ -62,10 +66,12 @@ JDLBAAAAAAAA...base64...
 BCPROV_JAR=$PWD/bcprov-jdk18on-1.79.jar ./tests/run.sh
 ```
 
-The suite currently passes **24/24** without optional native/BouncyCastle dependencies:
+The suite runs without optional native/BouncyCastle dependencies; when the
+native binary is built it also checks:
 
 * python round trip + tamper + wrong-key rejection for `Q2`/`Q3`/`Q5`
-* native (liboqs) round trip + tamper + wrong-key rejection
+* native encrypted-key round trip + wrong-passphrase and modified-key rejection
+* native signature tamper + wrong-key rejection
 * python ⇄ native cross-verification
 * BouncyCastle verifies both python- and native-produced signatures
 
